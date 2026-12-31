@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="FileManagement.API/FileManagement.API.csproj" />
+  <Project Path="FileManagement.Application/FileManagement.Application.csproj" />
+  <Project Path="FileManagement.Domain/FileManagement.Domain.csproj" />
+  <Project Path="FileManagement.Infrastructure/FileManagement.Infrastructure.csproj" />
+</Solution>
