@@ -1,35 +1,65 @@
-﻿using FileManagement.Infrastructure.Persistence;
+﻿using Azure.Core;
+using Azure.Identity;
+using Azure.Storage.Blobs;
+using FileManagement.Application.Interfaces;
+using FileManagement.Infrastructure.AzureStorage;
+using FileManagement.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.EntityFrameworkCore;
-using Azure.Storage.Blobs;
+using Microsoft.Extensions.Hosting;
 
-namespace FileManagement.Infrastructure
+namespace FileManagement.Infrastructure;
+
+public static class DependencyInjection
 {
-    public static class DependencyInjection
+    public static IServiceCollection AddInfrastructure(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        IHostEnvironment environment)
     {
-        public static IServiceCollection AddInfrastructure(this IServiceCollection services,IConfiguration configuration)
+        // SQL Server
+        var connectionString =
+            configuration.GetConnectionString("DefaultConnection");
+
+        if (!string.IsNullOrWhiteSpace(connectionString))
         {
-            var connectionString = configuration.GetConnectionString("DefaultConnection");
-
-            if (!string.IsNullOrEmpty(connectionString))
-            {
-                services.AddDbContext<FileManagementDbcontext>(options =>
-                {
-                    options.UseSqlServer(connectionString);
-                });
-            }
-
-            var blobConnectionString = configuration["AzureStorage:ConnectionString"];
-            var blobServiceUri = configuration["AzureStorage:ServiceUri"];
-            if (!string.IsNullOrEmpty(blobConnectionString)){
-                services.AddSingleton(new BlobServiceClient(blobConnectionString));
-            }
-            else if(!string.IsNullOrEmpty(blobServiceUri))
-            {
-                services.AddSingleton(new BlobServiceClient(new Uri(blobServiceUri), new Azure.Identity.DefaultAzureCredential()));
-            }
-            return services;
+            services.AddDbContext<FileManagementDbcontext>(
+                options => options.UseSqlServer(connectionString));
         }
+
+        // Azure Storage configuration
+        services.Configure<AzureStorageOptions>(configuration.GetSection(AzureStorageOptions.SectionName));
+
+        var storageUri =
+            configuration["AzureStorage:ServiceUri"];
+
+        if (!Uri.TryCreate(
+                storageUri,
+                UriKind.Absolute,
+                out var serviceUri) ||
+            serviceUri.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new InvalidOperationException(
+                "A valid HTTPS Azure Storage ServiceUri is required.");
+        }
+        TokenCredential credential = environment.IsDevelopment()
+    ? new AzureCliCredential(new AzureCliCredentialOptions
+    {
+        ProcessTimeout = TimeSpan.FromSeconds(60)
+    })
+    : new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned);
+        // Azure Blob Storage client
+        services.AddSingleton(
+            _ => new BlobServiceClient(
+                serviceUri,
+                credential));
+
+        // Storage service
+        services.AddScoped<
+            IBlobStorageService,
+            AzureBlobStorageService>();
+
+        return services;
     }
 }

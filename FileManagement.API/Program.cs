@@ -11,7 +11,7 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-builder.Services.AddInfrastructure(configuration);
+builder.Services.AddInfrastructure(configuration, builder.Environment);
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AngularClient", policy =>
