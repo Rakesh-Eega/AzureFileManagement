@@ -2,14 +2,13 @@
 using Azure.Identity;
 using Azure.Storage.Blobs;
 using FileManagement.Application.Interfaces;
-using FileManagement.Infrastructure.AzureStorage;
+using FileManagement.Infrastructure.Configuration;
 using FileManagement.Infrastructure.Persistence;
+using FileManagement.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-
-namespace FileManagement.Infrastructure;
 
 public static class DependencyInjection
 {
@@ -22,43 +21,75 @@ public static class DependencyInjection
         var connectionString =
             configuration.GetConnectionString("DefaultConnection");
 
-        if (!string.IsNullOrWhiteSpace(connectionString))
+        if (string.IsNullOrWhiteSpace(connectionString))
         {
-            services.AddDbContext<FileManagementDbcontext>(
-                options => options.UseSqlServer(connectionString));
+            throw new InvalidOperationException(
+                "Database connection string is missing.");
         }
 
-        // Azure Storage configuration
-        services.Configure<AzureStorageOptions>(configuration.GetSection(AzureStorageOptions.SectionName));
+        services.AddDbContext<FileManagementDbContext>(
+            options => options.UseSqlServer(connectionString));
 
-        var storageUri =
-            configuration["AzureStorage:ServiceUri"];
+        // Azure Storage configuration
+        services.Configure<AzureStorageOptions>(
+            configuration.GetSection(
+                AzureStorageOptions.SectionName));
+
+        var storageOptions = configuration
+            .GetSection(AzureStorageOptions.SectionName)
+            .Get<AzureStorageOptions>()
+            ?? throw new InvalidOperationException(
+                "Azure Storage configuration is missing.");
 
         if (!Uri.TryCreate(
-                storageUri,
+                storageOptions.ServiceUri,
                 UriKind.Absolute,
                 out var serviceUri) ||
             serviceUri.Scheme != Uri.UriSchemeHttps)
         {
             throw new InvalidOperationException(
-                "A valid HTTPS Azure Storage ServiceUri is required.");
+                "Invalid Azure Storage ServiceUri.");
         }
-        TokenCredential credential = environment.IsDevelopment()
-    ? new AzureCliCredential(new AzureCliCredentialOptions
-    {
-        ProcessTimeout = TimeSpan.FromSeconds(60)
-    })
-    : new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned);
+
+        if (string.IsNullOrWhiteSpace(storageOptions.ContainerName))
+        {
+            throw new InvalidOperationException(
+                "Azure Storage container name is missing.");
+        }
+
+        // Select Azure authentication strategy
+        TokenCredential credential;
+
+        if (environment.IsDevelopment())
+        {
+            credential = new AzureCliCredential(
+                new AzureCliCredentialOptions
+                {
+                    ProcessTimeout = TimeSpan.FromSeconds(60)
+                });
+        }
+        else
+        {
+            credential = new ManagedIdentityCredential(
+                ManagedIdentityId.SystemAssigned);
+        }
+
         // Azure Blob Storage client
         services.AddSingleton(
             _ => new BlobServiceClient(
                 serviceUri,
                 credential));
 
-        // Storage service
+        // Application services
         services.AddScoped<
             IBlobStorageService,
             AzureBlobStorageService>();
+
+        services.AddScoped<
+            IFileUploadService,
+            FileUploadService>();
+
+        services.AddScoped<IFileManagementService, FileManagementService>();
 
         return services;
     }

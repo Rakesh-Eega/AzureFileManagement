@@ -1,16 +1,34 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using FileManagement.Domain.Entities;
 
-namespace FileManagement.Infrastructure.Persistence
+using FileManagement.Infrastructure.Persistence.Configurations;
+
+using Microsoft.EntityFrameworkCore;
+
+namespace FileManagement.Infrastructure.Persistence;
+
+public class FileManagementDbContext : DbContext
 {
-    public sealed class FileManagementDbcontext:DbContext
+    public FileManagementDbContext(
+        DbContextOptions<FileManagementDbContext> options)
+        : base(options)
     {
-        public FileManagementDbcontext(DbContextOptions<FileManagementDbcontext> options) : base(options)
-        {
-        }
+    }
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
-        {
-            base.OnModelCreating(modelBuilder);
-        }
+    public DbSet<FileMetadata> FileMetadata =>
+        Set<FileMetadata>();
+
+    public DbSet<UploadSession> UploadSessions =>
+        Set<UploadSession>();
+
+    protected override void OnModelCreating(
+        ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        modelBuilder.ApplyConfiguration(
+            new FileMetadataConfiguration());
+
+        modelBuilder.ApplyConfiguration(
+            new UploadSessionConfiguration());
     }
 }

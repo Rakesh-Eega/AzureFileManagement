@@ -1,133 +1,93 @@
-﻿
+﻿using System.Security.Claims;
+using FileManagement.Application.DTOs.Uploads;
 using FileManagement.Application.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System.Security.Claims;
+using Microsoft.Identity.Web.Resource;
 
 namespace FileManagement.API.Controllers;
 
 [ApiController]
 [Route("api/uploads")]
 [Authorize]
-public sealed class UploadsController : ControllerBase
+[RequiredScope("Files.ReadWrite")]
+public class UploadsController : ControllerBase
 {
-    private readonly IBlobStorageService _blobStorageService;
+    private readonly IFileUploadService _fileUploadService;
 
     public UploadsController(
-        IBlobStorageService blobStorageService)
+        IFileUploadService fileUploadService)
     {
-        _blobStorageService = blobStorageService;
+        _fileUploadService = fileUploadService;
     }
 
     [HttpPost("initiate")]
-    public async Task<IActionResult> Initiate(
+    public async Task<IActionResult> InitiateUpload(
         [FromBody] InitiateUploadRequest request,
         CancellationToken cancellationToken)
     {
-        var ownerId = GetOwnerId();
+        var ownerId = User.FindFirstValue(
+            "http://schemas.microsoft.com/identity/claims/objectidentifier");
 
-        if (!Guid.TryParse(ownerId, out _))
+        if (string.IsNullOrWhiteSpace(ownerId))
         {
-            return Unauthorized();
+            return Unauthorized(new
+            {
+                message = "User object ID claim is missing."
+            });
         }
 
         try
         {
-            var ticket =
-                await _blobStorageService.GenerateUploadSasAsync(
-                    request.FileName,
-                    request.ContentType,
-                    request.FileSize,
-                    ownerId!,
-                    cancellationToken);
+            var result = await _fileUploadService.InitiateUploadAsync(
+                request,
+                ownerId,
+                cancellationToken);
 
-            return Ok(new
-            {
-                ticket.BlobName,
-                UploadUrl = ticket.UploadUrl.ToString(),
-                ticket.ExpiresAt,
-                ticket.ContentType,
-                ticket.MaxFileSizeBytes
-            });
+            return Ok(result);
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(new
-            {
-                message = ex.Message
-            });
+            return BadRequest(new { message = ex.Message });
         }
     }
 
     [HttpPost("complete")]
-    public async Task<IActionResult> Complete(
+    public async Task<IActionResult> CompleteUpload(
         [FromBody] CompleteUploadRequest request,
         CancellationToken cancellationToken)
     {
-        var ownerId = GetOwnerId();
+        var ownerId = User.FindFirstValue(
+            "http://schemas.microsoft.com/identity/claims/objectidentifier");
 
-        if (!Guid.TryParse(ownerId, out _))
+        if (string.IsNullOrWhiteSpace(ownerId))
         {
-            return Unauthorized();
-        }
-
-        // Ensure users can only verify their own blobs.
-        if (string.IsNullOrWhiteSpace(request.BlobName) ||
-            !request.BlobName.StartsWith(
-                ownerId + "/",
-                StringComparison.Ordinal))
-        {
-            return Forbid();
+            return Unauthorized(new
+            {
+                message = "User object ID claim is missing."
+            });
         }
 
         try
         {
-            var result =
-                await _blobStorageService.VerifyUploadAsync(
-                    request.BlobName,
-                    request.ExpectedSize,
-                    cancellationToken);
+            var result = await _fileUploadService.CompleteUploadAsync(
+                request,
+                ownerId,
+                cancellationToken);
 
-            return Ok(new
-            {
-                Message = "Upload verified successfully.",
-                result.Exists,
-                result.FileSize,
-                result.ContentType,
-                result.ETag
-            });
+            return Ok(result);
         }
-        catch (Azure.RequestFailedException ex)
-            when (ex.Status == 404)
+        catch (KeyNotFoundException ex)
         {
-            return NotFound(new
-            {
-                message = "Uploaded file was not found."
-            });
+            return NotFound(new { message = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
-            return BadRequest(new
-            {
-                message = ex.Message
-            });
+            return Conflict(new { message = ex.Message });
         }
     }
-
-    private string? GetOwnerId()
-    {
-        return User.FindFirst("oid")?.Value
-            ?? User.FindFirst(
-                "http://schemas.microsoft.com/identity/claims/objectidentifier")?.Value
-            ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-    }
 }
-
-public sealed record InitiateUploadRequest(
-    string FileName,
-    string ContentType,
-    long FileSize);
-
-public sealed record CompleteUploadRequest(
-    string BlobName,
-    long ExpectedSize);

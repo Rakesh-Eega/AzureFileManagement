@@ -1,19 +1,23 @@
-﻿
-namespace FileManagement.Application.Interfaces;
+﻿namespace FileManagement.Application.Interfaces;
 
 public interface IBlobStorageService
 {
     Task<BlobUploadTicket> GenerateUploadSasAsync(
-        string fileName,
+        string blobName,
         string contentType,
         long fileSize,
-        string ownerId,
         CancellationToken cancellationToken);
 
     Task<BlobVerificationResult> VerifyUploadAsync(
         string blobName,
-        long expectedSize,
         CancellationToken cancellationToken);
+
+    Task DeleteBlobAsync(
+        string blobName,
+        CancellationToken cancellationToken);
+    Task<Uri> GenerateDownloadSasAsync(
+    string blobName,
+    CancellationToken cancellationToken);
 }
 
 public sealed record BlobUploadTicket(
@@ -21,10 +25,12 @@ public sealed record BlobUploadTicket(
     Uri UploadUrl,
     DateTimeOffset ExpiresAt,
     string ContentType,
-    long MaxFileSizeBytes);
+    long MaxFileSizeBytes
+);
 
 public sealed record BlobVerificationResult(
     bool Exists,
     long FileSize,
     string ContentType,
-    string ETag);
+    string ETag
+);

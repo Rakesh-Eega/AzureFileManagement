@@ -3,14 +3,15 @@ using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Sas;
 using FileManagement.Application.Interfaces;
+using FileManagement.Infrastructure.Configuration;
 using Microsoft.Extensions.Options;
 
-namespace FileManagement.Infrastructure.AzureStorage;
+namespace FileManagement.Infrastructure.Services;
 
-public sealed class AzureBlobStorageService
-    : IBlobStorageService
+public sealed class AzureBlobStorageService : IBlobStorageService
 {
     private readonly BlobServiceClient _blobServiceClient;
+    private readonly BlobContainerClient _containerClient;
     private readonly AzureStorageOptions _options;
 
     public AzureBlobStorageService(
@@ -19,131 +20,176 @@ public sealed class AzureBlobStorageService
     {
         _blobServiceClient = blobServiceClient;
         _options = options.Value;
+
+        _containerClient =
+            _blobServiceClient.GetBlobContainerClient(
+                _options.ContainerName);
     }
 
     public async Task<BlobUploadTicket> GenerateUploadSasAsync(
-        string fileName,
+        string blobName,
         string contentType,
         long fileSize,
-        string ownerId,
         CancellationToken cancellationToken)
     {
-        ValidateFile(fileName, contentType, fileSize);
+        if (string.IsNullOrWhiteSpace(blobName))
+            throw new ArgumentException("Blob name is required.");
 
-        var containerClient =
-            _blobServiceClient.GetBlobContainerClient(
-                _options.ContainerName);
+        if (fileSize <= 0 ||
+            fileSize > _options.MaxFileSizeBytes)
+        {
+            throw new ArgumentException("Invalid file size.");
+        }
 
-        // Unique blob name prevents filename collisions.
-        var extension = Path.GetExtension(fileName);
-
-        var blobName =
-            $"{ownerId}/{Guid.NewGuid():N}{extension}";
-
-        var blobClient =
-            containerClient.GetBlobClient(blobName);
+        // Get the Blob client for the server-generated blob name.
+        var blobClient = _containerClient.GetBlobClient(blobName);
 
         var now = DateTimeOffset.UtcNow;
 
-        // Obtain a delegation key using Entra credentials.
-        var delegationKey =
+        // Allow a small clock-skew buffer.
+        var startsOn = now.AddMinutes(-5);
+
+        var sasExpiresOn =
+            now.AddMinutes(_options.SasExpiryMinutes);
+
+        var delegationKeyExpiresOn =
+            now.AddHours(_options.DelegationKeyValidityHours);
+
+        // Delegation key must remain valid for the SAS lifetime.
+        if (delegationKeyExpiresOn < sasExpiresOn)
+        {
+            delegationKeyExpiresOn = sasExpiresOn.AddMinutes(5);
+        }
+
+        // Request a User Delegation Key from Azure Storage.
+        var delegationKeyResponse =
             await _blobServiceClient.GetUserDelegationKeyAsync(
-                now.AddMinutes(-5),
-                now.AddHours(
-                    _options.DelegationKeyValidityHours),
+                startsOn,
+                delegationKeyExpiresOn,
                 cancellationToken);
 
-        var expiresAt =
-            now.AddMinutes(_options.SasExpiryMinutes);
+        var delegationKey = delegationKeyResponse.Value;
+
+        // Generate SAS with create and write permissions.
+        var sasBuilder = new BlobSasBuilder
+        {
+            BlobContainerName = _options.ContainerName,
+            BlobName = blobName,
+            Resource = "b",
+            StartsOn = startsOn,
+            ExpiresOn = sasExpiresOn,
+            Protocol = SasProtocol.Https,
+            ContentType = contentType
+        };
+
+        sasBuilder.SetPermissions(
+            BlobSasPermissions.Create |
+            BlobSasPermissions.Write);
+
+        // Generate User Delegation SAS URL.
+        var uploadUrl = blobClient.GenerateUserDelegationSasUri(
+            sasBuilder,
+            delegationKey);
+
+        return new BlobUploadTicket(
+            blobName,
+            uploadUrl,
+            sasExpiresOn,
+            contentType,
+            _options.MaxFileSizeBytes
+        );
+    }
+
+    public async Task<BlobVerificationResult> VerifyUploadAsync(
+        string blobName,
+        CancellationToken cancellationToken)
+    {
+        var blobClient =
+            _containerClient.GetBlobClient(blobName);
+
+        // Check whether the uploaded Blob exists.
+        var existsResponse =
+            await blobClient.ExistsAsync(cancellationToken);
+
+        if (!existsResponse.Value)
+        {
+            return new BlobVerificationResult(
+                false,
+                0,
+                string.Empty,
+                string.Empty);
+        }
+
+        // Read actual Blob properties from Azure Storage.
+        var propertiesResponse =
+            await blobClient.GetPropertiesAsync(
+                cancellationToken: cancellationToken);
+
+        var properties = propertiesResponse.Value;
+
+        return new BlobVerificationResult(
+            true,
+            properties.ContentLength,
+            properties.ContentType ?? string.Empty,
+            properties.ETag.ToString()
+        );
+    }
+
+    public async Task DeleteBlobAsync(
+        string blobName,
+        CancellationToken cancellationToken)
+    {
+        var blobClient =
+            _containerClient.GetBlobClient(blobName);
+
+        await blobClient.DeleteIfExistsAsync(
+            DeleteSnapshotsOption.IncludeSnapshots,
+            cancellationToken: cancellationToken);
+    }
+
+    public async Task<Uri> GenerateDownloadSasAsync(
+    string blobName,
+    CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(blobName))
+            throw new ArgumentException("Blob name is required.");
+
+        var blobClient = _containerClient.GetBlobClient(blobName);
+
+        var exists = await blobClient.ExistsAsync(cancellationToken);
+
+        if (!exists.Value)
+            throw new FileNotFoundException("Blob not found.");
+
+        var now = DateTimeOffset.UtcNow;
+
+        var startsOn = now.AddMinutes(-5);
+
+        var expiresOn = now.AddMinutes(10);
+
+        var delegationKeyResponse =
+            await _blobServiceClient.GetUserDelegationKeyAsync(
+                startsOn,
+                expiresOn.AddMinutes(5),
+                cancellationToken);
+
+        var delegationKey = delegationKeyResponse.Value;
 
         var sasBuilder = new BlobSasBuilder
         {
             BlobContainerName = _options.ContainerName,
             BlobName = blobName,
             Resource = "b",
-            StartsOn = now.AddMinutes(-5),
-            ExpiresOn = expiresAt,
+            StartsOn = startsOn,
+            ExpiresOn = expiresOn,
             Protocol = SasProtocol.Https
         };
 
-        // Only allow creation and writing.
-        sasBuilder.SetPermissions(
-            BlobSasPermissions.Create |
-            BlobSasPermissions.Write);
+        // Read-only permission.
+        sasBuilder.SetPermissions(BlobSasPermissions.Read);
 
-        // Generate SAS using the delegation key.
-        var sasUri = new BlobUriBuilder(blobClient.Uri)
-        {
-            Sas = sasBuilder.ToSasQueryParameters(
-                delegationKey,
-                _blobServiceClient.AccountName)
-        }.ToUri();
-
-        return new BlobUploadTicket(
-            blobName,
-            sasUri,
-            expiresAt,
-            contentType,
-            _options.MaxFileSizeBytes);
-    }
-
-    public async Task<BlobVerificationResult> VerifyUploadAsync(
-        string blobName,
-        long expectedSize,
-        CancellationToken cancellationToken)
-    {
-        var containerClient =
-            _blobServiceClient.GetBlobContainerClient(
-                _options.ContainerName);
-
-        var blobClient =
-            containerClient.GetBlobClient(blobName);
-
-        var properties =
-            await blobClient.GetPropertiesAsync(
-                cancellationToken: cancellationToken);
-
-        var actualSize = properties.Value.ContentLength;
-
-        if (actualSize != expectedSize)
-        {
-            throw new InvalidOperationException(
-                "Uploaded file size does not match expected size.");
-        }
-
-        return new BlobVerificationResult(
-            true,
-            actualSize,
-            properties.Value.ContentType,
-            properties.Value.ETag.ToString());
-    }
-
-    private void ValidateFile(
-        string fileName,
-        string contentType,
-        long fileSize)
-    {
-        if (string.IsNullOrWhiteSpace(fileName) ||
-            fileName != Path.GetFileName(fileName) ||
-            fileName.Length > 255)
-        {
-            throw new ArgumentException(
-                "Invalid file name.");
-        }
-
-        if (fileSize <= 0 ||
-            fileSize > _options.MaxFileSizeBytes)
-        {
-            throw new ArgumentException(
-                "File size is not allowed.");
-        }
-
-        if (!_options.AllowedContentTypes.Contains(
-            contentType,
-            StringComparer.OrdinalIgnoreCase))
-        {
-            throw new ArgumentException(
-                "File content type is not allowed.");
-        }
+        return blobClient.GenerateUserDelegationSasUri(
+            sasBuilder,
+            delegationKey);
     }
 }
